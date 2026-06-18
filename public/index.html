@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Dynamic A* Moving Target Simulation</title>
+    <style>
+        body {
+            display: flex; flex-direction: column; align-items: center; justify-content: center;
+            min-height: 100vh; margin: 0; background-color: #121212; color: #ffffff;
+            font-family: system-ui, -apple-system, sans-serif;
+        }
+        .header { text-align: center; margin-bottom: 20px; }
+        .controls {
+            display: flex; gap: 15px; margin-bottom: 20px; padding: 15px;
+            background: #1e1e1e; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.3);
+        }
+        .controls button {
+            padding: 8px 16px; background-color: #03dac6; border: none; border-radius: 4px; 
+            cursor: pointer; font-weight: bold; transition: 0.2s;
+        }
+        .controls button:hover { background-color: #00b3a6; }
+        
+        #grid-container {
+            width: 80vmin; height: 80vmin; background-color: #1e1e1e;
+            border: 2px solid #333; display: grid; cursor: crosshair;
+        }
+        .cell { border: 1px solid rgba(255, 255, 255, 0.05); box-sizing: border-box; }
+        .cell.wall { background-color: #333; }
+        .cell.open { background-color: transparent; }
+        .cell.path { background-color: rgba(187, 134, 252, 0.4); }
+        .cell.npc { background-color: #cf6679; border-radius: 50%; transform: scale(0.8); }
+        .cell.target { background-color: #03dac6; border-radius: 50%; transform: scale(0.6); }
+    </style>
+</head>
+<body>
+
+    <div class="header">
+        <h2>Dynamic A*</h2>
+        <p>Click empty cells to move the target</p>
+    </div>
+
+    <div class="controls">
+        <button id="reset-btn">Generate New Topological Map</button>
+    </div>
+
+    <div id="grid-container"></div>
+
+    <script>
+        let wasmExports = null;
+        const n = 25; const m = 25;
+        let gridData = [];
+        
+        // Simulation State
+        let currentPath = [];
+        let npcPos = { x: 0, y: 0 };
+        let targetPos = { x: n - 1, y: m - 1 };
+        let lastKnownTarget = { x: n - 1, y: m - 1 };
+        const recalculationThreshold = 5;
+        let gameLoop = null;
+
+        WebAssembly.instantiateStreaming(fetch("dynamic_astar.wasm"))
+            .then(obj => {
+                wasmExports = obj.instance.exports;
+                initMap();
+                startGameLoop();
+            });
+
+        document.getElementById('reset-btn').addEventListener('click', initMap);
+
+        function initMap() {
+            const seed = Math.floor(Math.random() * 1000000);
+            const gridPtr = wasmExports.initSimulation(n, m, seed);
+            
+            const HEAP32 = new Int32Array(wasmExports.memory.buffer);
+            gridData = Array.from(HEAP32.subarray(gridPtr / 4, (gridPtr / 4) + (n * m)));
+            
+            npcPos = { x: 0, y: 0 };
+            targetPos = { x: n - 1, y: m - 1 };
+            currentPath = [];
+            updateTargetState(targetPos);
+            renderGrid();
+        }
+
+        function updateTargetState(newTarget) {
+            wasmExports.resetVolatileMemory(); 
+
+            let delta = Math.max(Math.abs(newTarget.x - lastKnownTarget.x), 
+                                 Math.abs(newTarget.y - lastKnownTarget.y));
+
+            if (currentPath.length === 0 || delta > recalculationThreshold) {
+                // Target moved too far. Full A* Recalculation.
+                currentPath = fetchPathFromWasm(npcPos, newTarget);
+                lastKnownTarget = Object.assign({}, newTarget);
+            } else if (delta > 0 && delta <= recalculationThreshold) {
+                // Target moved slightly. Splice the path from the current tail.
+                let tail = currentPath.length > 0 ? currentPath[currentPath.length - 1] : npcPos;
+                let splice = fetchPathFromWasm(tail, newTarget);
+                
+                if (splice.length > 0) {
+                    splice.shift(); // Remove overlapping tail node
+                    currentPath.push(...splice);
+                }
+                lastKnownTarget = Object.assign({}, newTarget);
+            }
+        }
+
+        function fetchPathFromWasm(start, end) {
+            const pathPtr = wasmExports.getPath(start.x, start.y, end.x, end.y);
+            const HEAP32 = new Int32Array(wasmExports.memory.buffer);
+            
+            const length = HEAP32[pathPtr / 4];
+            let path = [];
+            for (let i = 0; i < length; i++) {
+                path.push({
+                    x: HEAP32[(pathPtr / 4) + 1 + i * 2],
+                    y: HEAP32[(pathPtr / 4) + 2 + i * 2]
+                });
+            }
+            return path;
+        }
+
+        function startGameLoop() {
+            if(gameLoop) clearInterval(gameLoop);
+            gameLoop = setInterval(() => {
+                if (currentPath.length > 0) {
+                    let nextStep = currentPath.shift();
+                    npcPos = nextStep;
+                }
+                renderGrid();
+            }, 250); // Engine tick rate
+        }
+
+        function renderGrid() {
+            const container = document.getElementById('grid-container');
+            container.innerHTML = '';
+            container.style.gridTemplateColumns = `repeat(${n}, 1fr)`;
+            container.style.gridTemplateRows = `repeat(${m}, 1fr)`;
+
+            for (let y = 0; y < m; y++) {
+                for (let x = 0; x < n; x++) {
+                    const cell = document.createElement('div');
+                    cell.className = 'cell';
+                    
+                    const isWall = gridData[y * n + x] === -1;
+                    if (isWall) cell.classList.add('wall');
+                    else cell.classList.add('open');
+
+                    // Check path overlay
+                    if (currentPath.some(p => p.x === x && p.y === y)) {
+                        cell.classList.add('path');
+                    }
+
+                    // Check entities
+                    if (npcPos.x === x && npcPos.y === y) cell.classList.add('npc');
+                    else if (targetPos.x === x && targetPos.y === y) cell.classList.add('target');
+
+                    // User Interaction
+                    cell.addEventListener('click', () => {
+                        if (!isWall) {
+                            targetPos = { x, y };
+                            updateTargetState(targetPos);
+                        }
+                    });
+
+                    container.appendChild(cell);
+                }
+            }
+        }
+    </script>
+</body>
+</html>
