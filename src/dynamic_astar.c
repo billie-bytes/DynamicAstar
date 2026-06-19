@@ -137,3 +137,27 @@ int* getPath(int startX, int startY, int targetX, int targetY) {
 
     return out_path;
 }
+
+
+function updateTargetState(newTarget) {
+    wasmExports.resetVolatileMemory(); // Clear previous A* arrays, keep map
+
+    let delta = Math.max(Math.abs(newTarget.x - lastKnownTarget.x), 
+                         Math.abs(newTarget.y - lastKnownTarget.y));
+
+    if (currentPath.length === 0 || delta > recalculationThreshold) {
+        // Target moved significantly or no path exists. Full A* recalculation.
+        currentPath = fetchPathFromWasm(npcPos, newTarget);
+        lastKnownTarget = Object.assign({}, newTarget);
+    } else if (delta > 0 && delta <= recalculationThreshold) {
+        // Target moved slightly. Splice the path from the current tail.
+        let tail = currentPath.length > 0 ? currentPath[currentPath.length - 1] : npcPos;
+        let splice = fetchPathFromWasm(tail, newTarget);
+        
+        if (splice.length > 0) {
+            splice.shift(); // Remove overlapping tail node
+            currentPath.push(...splice);
+        }
+        lastKnownTarget = Object.assign({}, newTarget);
+    }
+}
